@@ -1,5 +1,9 @@
+mod adcrypt;
 pub mod aff;
 pub mod aff4;
+pub mod credentials;
+mod encryption;
+mod error;
 pub mod ewf;
 pub mod qcow2;
 pub mod raw;
@@ -17,6 +21,10 @@ use utils::checked_offset;
 use vhdx::VHDX;
 use vmdk::VMDK;
 
+pub use adcrypt::AdcryptInfo;
+pub use credentials::BodyOpenOptions;
+pub use encryption::{CredentialKind, EncryptionInfo};
+pub use error::{BodyOpenError, BodyOpenErrorKind};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
@@ -97,17 +105,48 @@ impl Body {
     /// report missing, disconnected, or unreadable evidence back to their caller.
     /// If the format string is "auto", the image format will be auto-detected.
     pub fn try_new(file_path: String, format: &str) -> Result<Body, String> {
+        Self::try_new_with_options(file_path, format, &BodyOpenOptions::default())
+    }
+
+    /// Open evidence with optional credentials. This never prompts for a
+    /// password or terminates the process. Existing constructors use no credentials.
+    pub fn try_new_with_options(
+        file_path: String,
+        format: &str,
+        options: &BodyOpenOptions,
+    ) -> Result<Body, String> {
+        Self::open(file_path, format, options).map_err(|error| error.to_string())
+    }
+
+    /// Open a container with credentials and machine-readable errors.
+    /// This never prompts. The existing try_new constructors retain their
+    /// string errors for compatibility.
+    pub fn open(
+        file_path: String,
+        format: &str,
+        options: &BodyOpenOptions,
+    ) -> Result<Body, BodyOpenError> {
+        if let Some(encryption) = Self::probe_encryption(&file_path, format)? {
+            if !encryption.supported {
+                let reason = format!(
+                    "encrypted {} images are not supported ({})",
+                    encryption.format, encryption.scheme
+                );
+                return Err(BodyOpenError::unsupported(encryption, reason));
+            }
+        }
         if format == "auto" {
             return Ok(Body {
                 path: file_path.clone(),
-                format: Self::try_detect_format(&file_path)?,
+                format: Self::try_detect_format(&file_path, options)?,
             });
         }
 
         let body = match format {
             "ewf" => {
-                let evidence = EWF::new(&file_path)
-                    .map_err(|err| format!("failed to open EWF evidence '{file_path}': {err}"))?;
+                let evidence = EWF::open_typed(&file_path, options.password()).map_err(|err| {
+                    err.context(format!("failed to open EWF evidence '{file_path}'"))
+                })?;
                 Body {
                     path: file_path,
                     format: BodyFormat::EWF {
@@ -183,13 +222,54 @@ impl Body {
                 }
             }
             _ => {
-                return Err(format!(
-                    "invalid format '{format}'. Supported formats are 'raw', 'ewf', 'vmdk', 'aff', 'aff4', 'qcow2', 'vhdx' or 'auto'"
+                return Err(BodyOpenError::new(
+                    BodyOpenErrorKind::InvalidFormat,
+                    format!("invalid format '{format}'. Supported formats are 'raw', 'ewf', 'vmdk', 'aff', 'aff4', 'qcow2', 'vhdx' or 'auto'")
                 ));
             }
         };
 
         Ok(body)
+    }
+
+    /// Inspect recognized container encryption without requesting a credential,
+    /// building chunk indexes, or checking the acquired disk data.
+    /// An explicitly selected raw image is never treated as a container.
+    pub fn probe_encryption(
+        file_path: &str,
+        format: &str,
+    ) -> Result<Option<EncryptionInfo>, BodyOpenError> {
+        if !matches!(
+            format,
+            "auto" | "raw" | "ewf" | "qcow2" | "vmdk" | "vhdx" | "aff" | "aff4" | "aff4l"
+        ) {
+            return Err(BodyOpenError::new(
+                BodyOpenErrorKind::InvalidFormat,
+                format!("invalid format '{format}'"),
+            ));
+        }
+        std::fs::File::open(file_path).map_err(|error| {
+            BodyOpenError::new(
+                BodyOpenErrorKind::Io,
+                format!("failed to open evidence '{file_path}': {error}"),
+            )
+        })?;
+        match format {
+            "ewf" => EWF::probe_encryption(file_path),
+            "qcow2" => QCOW2::probe_encryption(file_path),
+            "auto" if EWF::probe(file_path) => EWF::probe_encryption(file_path),
+            "auto" if QCOW2::probe(file_path) => QCOW2::probe_encryption(file_path),
+            _ => Ok(None),
+        }
+    }
+
+    /// Encryption of the evidence container, independent of any encrypted
+    /// partitions or files stored inside the acquired disk.
+    pub fn encryption_info(&self) -> Option<EncryptionInfo> {
+        match &self.format {
+            BodyFormat::EWF { image, .. } => image.encryption_info().map(EncryptionInfo::from),
+            _ => None,
+        }
     }
 
     pub fn new_from(file_path: String, format: &str, offset: Option<u64>) -> Body {
@@ -292,9 +372,15 @@ impl Body {
 
     /// Detect the image format by attempting to create each format.
     /// Currently, tries EWF first then falls back to RAW.
-    fn try_detect_format(file_path: &str) -> Result<BodyFormat, String> {
-        // Try EWF detection first.
-        if let Ok(evidence) = EWF::new(file_path) {
+    fn try_detect_format(
+        file_path: &str,
+        options: &BodyOpenOptions,
+    ) -> Result<BodyFormat, BodyOpenError> {
+        // A recognized EWF/ADCRYPT container must not silently become RAW when
+        // its password is missing, incorrect, or the acquisition is damaged.
+        if EWF::probe(file_path) {
+            let evidence = EWF::open_typed(file_path, options.password())
+                .map_err(|err| err.context(format!("failed to open EWF evidence '{file_path}'")))?;
             info!("Detected an EWF disk image.");
             return Ok(BodyFormat::EWF {
                 image: evidence,
@@ -364,7 +450,10 @@ impl Body {
                     description: "Raw image format".to_string(),
                 })
             }
-            Err(err) => Err(format!("failed to open evidence '{file_path}': {err}")),
+            Err(err) => Err(BodyOpenError::new(
+                BodyOpenErrorKind::Io,
+                format!("failed to open evidence '{file_path}': {err}"),
+            )),
         }
     }
 }

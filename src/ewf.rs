@@ -1,249 +1,641 @@
-//! **EWF (Expert Witness Format) reader utilities**
-//!
-//! This module provides all the data-structures and helper functions required to
-//! parse, inspect and stream data from a multi-segment **EWF / EnCase** forensic
-//! image (`.E01`, `.L01`, …).
-
-use crate::utils::read_exact_at;
+//! Seekable EWF images with optional AccessData ADCRYPT v1 decryption.
+use crate::adcrypt::{self, AdcryptInfo, Header, SegmentReader};
+use crate::utils::{checked_offset, le_u16, le_u32, le_u64};
+use crate::{BodyOpenError, BodyOpenErrorKind, EncryptionInfo};
 use flate2::read::ZlibDecoder;
-use log::{debug, error, info};
-use std::collections::HashMap;
+use log::{debug, info};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Header located at the very beginning of every *segment* (E01, E02 …).
-///
-/// The header starts with an 8-byte signature followed by some small control
-/// fields. Only the *segment number* is currently exposed – the remainder is
-/// preserved for integrity checks but never interpreted by the library.
-#[derive(Default, Clone)]
-struct EwfHeader {
-    /// Either `EVF` / `MVF` signature depending on the EWF **flavour**.
-    _signature: [u8; 8],
-    /// Logical position of the segment in the multi-part image (starts at `1`).
-    segment_number: u16,
-}
+const DESCRIPTOR_SIZE: u64 = 76;
+const MAX_METADATA_SIZE: usize = 16 * 1024 * 1024;
+const MAX_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+const MAX_TABLE_ENTRIES: u32 = 1024 * 1024;
+const E01_MAGIC: &[u8; 8] = b"EVF\x09\x0d\x0a\xff\0";
+const L01_MAGIC: &[u8; 8] = b"MVF\x09\x0d\x0a\xff\0";
+const LVF_MAGIC: &[u8; 8] = b"LVF\x09\x0d\x0a\xff\0";
 
-/// Generic *section descriptor* that precedes **every** section in the format
-/// (header, volume, table, data, …). It tells where to find the section and how
-/// large it is.
-///
-/// Refer to the official specification <https://github.com/libyal/libewf/blob/main/documentation/Expert%20Witness%20Compression%20Format%20(EWF).asciidoc#31-section-descriptor>
-#[derive(Clone)]
-struct EwfSectionDescriptor {
-    /// NUL-padded ASCII section kind (e.g. `header`, `table`, `done`).
-    section_type_def: String,
-    /// Offset **from the beginning of the segment** to the *next* section
-    /// descriptor.
-    next_section_offset: u64,
-    /// Raw size (in bytes) of the described section.
-    section_size: u64,
-    /// CRC-32 of the section header – currently ignored but kept for future
-    /// verification.
-    _checksum: u32,
-}
-
-/// Compressed *header* section — contains acquisition metadata (case number,
-/// examiner name, hashes, …). The structure is kept opaque for the moment.
-#[derive(Default, Clone)]
-struct EwfHeaderSection {
-    /// Inflated Zlib payload.
-    _data: Vec<u8>,
-    /// Parsed tab-separated key/value fields (identifier → value).
-    metadata: HashMap<String, String>,
-}
-
-/// *Volume* section – describes geometry of the acquired medium.
-#[derive(Default, Clone)]
-struct EwfVolumeSection {
-    /// How many *chunks* (compressed or raw) build the whole image.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Volume {
     chunk_count: u32,
-    /// Number of 512-byte sectors packed into a single *chunk*.
-    sector_per_chunk: u32,
-    /// Logical sector size in bytes (usually **512**).
+    sectors_per_chunk: u32,
     bytes_per_sector: u32,
-    /// Overall amount of sectors in the original evidence.
-    total_sector_count: u32,
+    total_sectors: u64,
 }
-
-/// Lightweight descriptor of a single *chunk*.
+impl Volume {
+    fn read(source: &SegmentReader, offset: u64, len: u64) -> Result<Self, String> {
+        if len < 28 {
+            return Err("truncated EWF volume section".into());
+        }
+        if len > MAX_METADATA_SIZE as u64 {
+            return Err("EWF volume section exceeds metadata limit".into());
+        }
+        let mut data = vec![0; len as usize];
+        source
+            .read_exact_at(offset, &mut data)
+            .map_err(|e| e.to_string())?;
+        let checksum_offset = data.len() - 4;
+        if adler2::adler32_slice(&data[..checksum_offset]) != le_u32(&data, checksum_offset)? {
+            return Err("EWF volume checksum mismatch".into());
+        }
+        let volume = Self {
+            chunk_count: le_u32(&data, 4)?,
+            sectors_per_chunk: le_u32(&data, 8)?,
+            bytes_per_sector: le_u32(&data, 12)?,
+            total_sectors: le_u64(&data, 16)?,
+        };
+        let size = u64::from(volume.sectors_per_chunk) * u64::from(volume.bytes_per_sector);
+        if volume.chunk_count == 0
+            || volume.sectors_per_chunk == 0
+            || !volume.bytes_per_sector.is_power_of_two()
+            || volume.bytes_per_sector > u16::MAX as u32
+            || size > MAX_CHUNK_SIZE as u64
+            || volume.total_sectors == 0
+        {
+            return Err("invalid or unsupported EWF volume geometry".into());
+        }
+        volume
+            .total_sectors
+            .checked_mul(u64::from(volume.bytes_per_sector))
+            .ok_or("EWF image size overflow")?;
+        if volume
+            .total_sectors
+            .div_ceil(u64::from(volume.sectors_per_chunk))
+            != u64::from(volume.chunk_count)
+        {
+            return Err("EWF chunk count does not cover the declared disk size".into());
+        }
+        Ok(volume)
+    }
+    fn chunk_size(&self) -> usize {
+        self.sectors_per_chunk as usize * self.bytes_per_sector as usize
+    }
+    fn image_size(&self) -> u64 {
+        self.total_sectors * u64::from(self.bytes_per_sector)
+    }
+}
 #[derive(Clone)]
 struct Chunk {
-    /// Whether this chunk is zlib-deflated.
-    compressed: bool,
-    /// Absolute offset (within the segment) to the start of the chunk payload.
-    data_offset: u64,
-    /// Chunk index **from the beginning of image**, not just its segment.
-    chunk_number: usize,
-}
-
-/// In-memory cache so repeated `read()` / `seek()` calls do not hammer the IO
-/// layer. It always stores **exactly one** chunk.
-#[derive(Clone)]
-struct ChunkCache {
-    /// Chunk global index (starting at 0).
-    number: usize,
-    /// Owning segment index (starting at 1, to match EWF convention).
     segment: usize,
-    /// Current read pointer *inside* the cached chunk.
-    ptr: usize,
-    /// Decompressed data of the cached chunk.
-    data: Vec<u8>,
+    offset: u64,
+    stored_size: usize,
+    compressed: bool,
 }
 
-impl Default for ChunkCache {
-    fn default() -> Self {
-        ChunkCache {
-            number: 0,
-            segment: 1,
-            ptr: 0,
-            data: Vec::new(),
-        }
-    }
-}
-
-/// Public façade – implements the `Read` / `Seek` traits over an entire multi-
-/// segment EWF image just like a `File` on the original evidence.
-#[derive(Default)]
+/// A bounded logical disk stream. Clones share immutable indexes and keys,
+/// while keeping independent cursors. Backing files are always read-only.
+#[derive(Clone, Default)]
 pub struct EWF {
-    /// File descriptors for every segment (ordered).
-    segments: Vec<File>,
-    /// Canonical paths of every opened segment, in the same order as
-    /// `segments`. Used to protect multi-file evidence during derivative
-    /// exports and to bind resumable operations to every backing file.
+    segments: Vec<SegmentReader>,
     segment_paths: Vec<PathBuf>,
-    /// Segment header (from the *last* parsed segment).
-    ewf_header: EwfHeader,
-    /// All discovered section descriptors of the currently processed segment.
-    sections: Vec<EwfSectionDescriptor>,
-    /// Global header (only one is expected per image even in multi-segment).
-    header: EwfHeaderSection,
-    /// Geometry / layout information.
-    volume: EwfVolumeSection,
-    /// Mapping `segment → [list of chunks]`.
-    chunks: HashMap<usize, Vec<Chunk>>,
-    /// Map `segment → offset` of the *sectors* section tail – helps delimitate
-    /// the last compressed chunk.
-    end_of_sectors: HashMap<usize, u64>,
-    /// Small read-ahead cache.
-    cached_chunk: ChunkCache,
-    /// Running counter while parsing tables.
-    chunk_count: usize,
-    /// Last absolute position after a `seek()` (needed for relative seeks).
+    metadata: HashMap<String, String>,
+    volume: Volume,
+    chunks: Arc<Vec<Chunk>>,
+    cached_chunk: Option<(usize, Arc<Vec<u8>>)>,
     position: u64,
+    encryption: Option<AdcryptInfo>,
 }
 
-// ===== impl EwfVolumeSection =================================================
-impl EwfVolumeSection {
-    /// Parse and inflate a *volume* section located at `offset` within `file`.
-    fn new(mut file: &File, offset: u64) -> Self {
-        let mut chunk_count = [0u8; 4];
-        let mut sector_per_chunk = [0u8; 4];
-        let mut bytes_per_sector = [0u8; 4];
-        let mut total_sector_count = [0u8; 4];
+impl EWF {
+    /// Open unencrypted EWF, or report that an ADCRYPT password is required.
+    pub fn new(file_path: &str) -> Result<Self, String> {
+        Self::open(file_path, None)
+    }
 
-        read_exact_at(&mut file, offset + 4, &mut chunk_count).unwrap();
-        read_exact_at(&mut file, offset + 8, &mut sector_per_chunk).unwrap();
-        read_exact_at(&mut file, offset + 12, &mut bytes_per_sector).unwrap();
-        read_exact_at(&mut file, offset + 16, &mut total_sector_count).unwrap();
+    /// Open ADCRYPT v1 using password bytes (UTF-8 for string passwords).
+    /// Certificate/private-key unlocking is not supported.
+    pub fn new_with_password(file_path: &str, password: &[u8]) -> Result<Self, String> {
+        Self::open(file_path, Some(password))
+    }
 
-        Self {
-            chunk_count: u32::from_le_bytes(chunk_count),
-            sector_per_chunk: u32::from_le_bytes(sector_per_chunk),
-            bytes_per_sector: u32::from_le_bytes(bytes_per_sector),
-            total_sector_count: u32::from_le_bytes(total_sector_count),
+    pub(crate) fn open(file_path: &str, password: Option<&[u8]>) -> Result<Self, String> {
+        Self::open_typed(file_path, password).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn open_typed(
+        file_path: &str,
+        password: Option<&[u8]>,
+    ) -> Result<Self, BodyOpenError> {
+        let files = find_files(Path::new(file_path))?;
+        let mut image = Self::default();
+        let mut chunks = Vec::new();
+        let mut key = None;
+        let mut seen = HashSet::new();
+        for (index, path) in files.iter().enumerate() {
+            let canonical = path
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve EWF segment {}: {e}", path.display()))?;
+            if !seen.insert(canonical.clone()) {
+                return Err(format!(
+                    "EWF segment set resolves the same backing file more than once: {}",
+                    canonical.display()
+                )
+                .into());
+            }
+            let mut file = File::open(&canonical)
+                .map_err(|e| format!("cannot open EWF segment {}: {e}", canonical.display()))?;
+            let mut base = 0;
+            if index == 0 && read_magic(&mut file).as_ref() == Some(adcrypt::MAGIC) {
+                let header = Header::read(&mut file)?;
+                key =
+                    Some(header.unlock(password.ok_or_else(|| {
+                        BodyOpenError::credential_required((&header.info).into())
+                    })?)?);
+                base = header.size;
+                image.encryption = Some(header.info);
+            }
+            let source = SegmentReader::new(file, base, key.clone(), index as u64)
+                .map_err(|e| e.to_string())?;
+            let (segment_chunks, terminal) = image
+                .parse_segment(&source, index, chunks.len())
+                .map_err(|e| format!("EWF segment {}: {e}", canonical.display()))?;
+            if terminal == "next" && index + 1 == files.len() {
+                return Err("incomplete EWF image: next segment is missing".into());
+            }
+            if terminal == "done" && index + 1 != files.len() {
+                return Err("unexpected EWF segment after the done section".into());
+            }
+            chunks.extend(segment_chunks);
+            image.segments.push(source);
+            image.segment_paths.push(canonical);
+        }
+        if image.volume.chunk_count == 0 || chunks.len() != image.volume.chunk_count as usize {
+            return Err(format!(
+                "incomplete EWF image: found {} chunks, expected {}",
+                chunks.len(),
+                image.volume.chunk_count
+            )
+            .into());
+        }
+        image.chunks = Arc::new(chunks);
+        Ok(image)
+    }
+
+    pub(crate) fn probe(file_path: &str) -> bool {
+        // Later encrypted segments have no signature of their own. Their
+        // segment filename must still lead to an EWF error if E01 is missing.
+        let later_segment = Path::new(file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                let bytes = e.as_bytes();
+                bytes.len() == 3
+                    && matches!(bytes[0].to_ascii_uppercase(), b'E' | b'L' | b'S')
+                    && bytes[1..].iter().all(u8::is_ascii_digit)
+                    && &bytes[1..] != b"01"
+            });
+        later_segment
+            || first_magic(file_path).is_some_and(|m| {
+                m == *E01_MAGIC || m == *L01_MAGIC || m == *LVF_MAGIC || m == *adcrypt::MAGIC
+            })
+    }
+    /// Signature detection only; does not authenticate or validate the image.
+    pub fn is_encrypted(file_path: &str) -> bool {
+        first_magic(file_path).as_ref() == Some(adcrypt::MAGIC)
+    }
+
+    pub(crate) fn probe_encryption(
+        file_path: &str,
+    ) -> Result<Option<EncryptionInfo>, BodyOpenError> {
+        let files = find_files(Path::new(file_path))?;
+        let first = files.first().ok_or("no EWF segments found")?;
+        let mut file = File::open(first).map_err(|error| {
+            BodyOpenError::new(
+                BodyOpenErrorKind::Io,
+                format!("cannot open EWF segment {}: {error}", first.display()),
+            )
+        })?;
+        if read_magic(&mut file).as_ref() == Some(adcrypt::MAGIC) {
+            let header = Header::read(&mut file)?;
+            Ok(Some((&header.info).into()))
+        } else {
+            Ok(None)
         }
     }
-
-    /// Computed size (in **bytes**) of a single *chunk*.
-    #[inline]
-    fn chunk_size(&self) -> usize {
-        self.sector_per_chunk as usize * self.bytes_per_sector as usize
+    pub fn encryption_info(&self) -> Option<&AdcryptInfo> {
+        self.encryption.as_ref()
+    }
+    pub fn get_sector_size(&self) -> u16 {
+        self.volume.bytes_per_sector as u16
+    }
+    pub fn get_image_size(&self) -> u64 {
+        self.volume.image_size()
+    }
+    pub fn backing_paths(&self) -> &[PathBuf] {
+        &self.segment_paths
+    }
+    pub fn print_info(&self) {
+        info!("EWF File Information:");
+        info!("Number of Segments: {}", self.segments.len());
+        if let Some(enc) = &self.encryption {
+            info!(
+                "Encryption: ADCRYPT v{} / {} / {} / PBKDF2 iterations {}",
+                enc.version, enc.cipher, enc.hash, enc.pbkdf2_iterations
+            );
+        }
+        let mut fields: Vec<_> = self
+            .metadata
+            .iter()
+            .filter(|(key, _)| key.as_str() != "p")
+            .collect();
+        fields.sort_by_key(|(key, _)| *key);
+        if !fields.is_empty() {
+            info!("Acquisition Metadata:");
+        }
+        for (key, value) in fields {
+            let label = match key.as_str() {
+                "c" | "cn" => "Case Number",
+                "n" | "en" => "Evidence Number",
+                "a" => "Description",
+                "e" | "ex" => "Examiner",
+                "t" | "nt" => "Notes",
+                "av" => "Application Version",
+                "ov" => "OS Version",
+                "m" => "Acquisition Date",
+                "u" => "System Date",
+                "r" => "Reserved",
+                _ => key,
+            };
+            info!("  {}: {}", label, value);
+        }
+        info!("Volume Information:");
+        info!("Chunk Count: {}", self.volume.chunk_count);
+        info!(
+            "Sectors Per Chunk: {} ({} bytes)",
+            self.volume.sectors_per_chunk,
+            self.volume.chunk_size()
+        );
+        info!("Bytes Per Sector: {}", self.volume.bytes_per_sector);
+        info!("Total Sector Count: {}", self.volume.total_sectors);
     }
 
-    /// Largest valid offset (`total_sector_count × bytes_per_sector`).
-    #[inline]
-    fn max_offset(&self) -> usize {
-        self.total_sector_count as usize * self.bytes_per_sector as usize
+    fn parse_segment(
+        &mut self,
+        source: &SegmentReader,
+        index: usize,
+        previous_chunks: usize,
+    ) -> Result<(Vec<Chunk>, String), String> {
+        let mut header = [0; 13];
+        source
+            .read_exact_at(0, &mut header)
+            .map_err(|e| e.to_string())?;
+        if header[..8] != *E01_MAGIC && header[..8] != *L01_MAGIC && header[..8] != *LVF_MAGIC {
+            return Err("invalid EWF signature after opening/decrypting the segment".into());
+        }
+        if header[8] != 1 || le_u16(&header, 11)? != 0 {
+            return Err("invalid EWF header fields".into());
+        }
+        if usize::from(le_u16(&header, 9)?) != index + 1 {
+            return Err("missing or out-of-order EWF segment (expected sequential segment numbers starting at 1)".into());
+        }
+        let mut offset: u64 = 13;
+        let mut chunks = Vec::<Chunk>::new();
+        let mut storage = Vec::<Range<u64>>::new();
+        let terminal;
+        loop {
+            let mut desc = [0; DESCRIPTOR_SIZE as usize];
+            source
+                .read_exact_at(offset, &mut desc)
+                .map_err(|e| format!("incomplete EWF section descriptor at {offset}: {e}"))?;
+            if adler2::adler32_slice(&desc[..72]) != le_u32(&desc, 72)? {
+                return Err(format!(
+                    "EWF section descriptor checksum mismatch at {offset}"
+                ));
+            }
+            let type_end = desc[..16].iter().position(|b| *b == 0).unwrap_or(16);
+            let kind =
+                std::str::from_utf8(&desc[..type_end]).map_err(|_| "invalid EWF section type")?;
+            let next = le_u64(&desc, 16)?;
+            let size = le_u64(&desc, 24)?;
+            if kind == "done" || kind == "next" {
+                if size != 0 && size != DESCRIPTOR_SIZE {
+                    return Err("invalid EWF terminal section size".into());
+                }
+                terminal = kind.to_owned();
+                break;
+            }
+            let end = offset
+                .checked_add(size)
+                .ok_or("EWF section offset overflow")?;
+            if size < DESCRIPTOR_SIZE {
+                return Err(format!("invalid EWF section size for '{kind}' at {offset}"));
+            }
+            if end > source.len() {
+                return Err(format!("truncated EWF section '{kind}' at {offset}: declared end {end} exceeds segment length {}", source.len()));
+            }
+            if next != end || next <= offset {
+                return Err(format!(
+                    "inconsistent EWF next-section offset for '{kind}' at {offset}"
+                ));
+            }
+            let body = offset + DESCRIPTOR_SIZE;
+            let len = size - DESCRIPTOR_SIZE;
+            match kind {
+                "header" | "header2" => {
+                    if len > MAX_METADATA_SIZE as u64 {
+                        return Err("EWF acquisition header exceeds metadata limit".into());
+                    }
+                    let mut compressed = vec![0; len as usize];
+                    source
+                        .read_exact_at(body, &mut compressed)
+                        .map_err(|e| e.to_string())?;
+                    let mut decoded = Vec::new();
+                    ZlibDecoder::new(&compressed[..])
+                        .take(MAX_METADATA_SIZE as u64 + 1)
+                        .read_to_end(&mut decoded)
+                        .map_err(|e| format!("invalid EWF acquisition header: {e}"))?;
+                    if decoded.len() > MAX_METADATA_SIZE {
+                        return Err("inflated EWF acquisition header exceeds metadata limit".into());
+                    }
+                    self.metadata
+                        .extend(EwfHeaderSection::parse_metadata(&decoded));
+                }
+                "disk" | "volume" | "data" => {
+                    let volume = Volume::read(source, body, len)?;
+                    if self.volume.chunk_count != 0 && self.volume != volume {
+                        return Err("inconsistent EWF volume sections".into());
+                    }
+                    self.volume = volume;
+                }
+                "sectors" => storage.push(body..end),
+                "table" => self.parse_table(
+                    source,
+                    body,
+                    len,
+                    index,
+                    previous_chunks,
+                    &mut chunks,
+                    &mut storage,
+                )?,
+                _ => {}
+            }
+            offset = next;
+        }
+        storage.sort_by_key(|r| r.start);
+        for number in 0..chunks.len() {
+            let start = chunks[number].offset;
+            let range_index = storage.partition_point(|r| r.start <= start);
+            let range = range_index
+                .checked_sub(1)
+                .and_then(|i| storage.get(i))
+                .filter(|r| start < r.end)
+                .ok_or("EWF chunk points outside sector/table data")?;
+            let end = if let Some(next) = chunks.get(number + 1) {
+                if next.offset <= start {
+                    return Err("invalid EWF chunk offset order".into());
+                }
+                next.offset.min(range.end)
+            } else {
+                range.end
+            };
+            let size = end - start;
+            if size == 0 || size > self.volume.chunk_size() as u64 + 65536 {
+                return Err("invalid or oversized EWF stored chunk".into());
+            }
+            chunks[number].stored_size = size as usize;
+        }
+        Ok((chunks, terminal))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_table(
+        &self,
+        source: &SegmentReader,
+        body: u64,
+        len: u64,
+        segment: usize,
+        previous_chunks: usize,
+        chunks: &mut Vec<Chunk>,
+        storage: &mut Vec<Range<u64>>,
+    ) -> Result<(), String> {
+        if self.volume.chunk_count == 0 || len < 28 {
+            return Err("missing EWF volume or truncated chunk table".into());
+        }
+        let mut header = [0; 24];
+        source
+            .read_exact_at(body, &mut header)
+            .map_err(|e| e.to_string())?;
+        let count = le_u32(&header, 0)?;
+        if count > MAX_TABLE_ENTRIES
+            || previous_chunks as u64 + chunks.len() as u64 + u64::from(count)
+                > u64::from(self.volume.chunk_count)
+        {
+            return Err("EWF chunk table exceeds declared chunk count or table limit".into());
+        }
+        let bytes = u64::from(count) * 4;
+        if 28 + bytes > len {
+            return Err("truncated EWF chunk table entries".into());
+        }
+        if adler2::adler32_slice(&header[..20]) != le_u32(&header, 20)? {
+            return Err("EWF table header checksum mismatch".into());
+        }
+        let base = le_u64(&header, 8)?;
+        let mut entries = vec![0; bytes as usize];
+        source
+            .read_exact_at(body + 24, &mut entries)
+            .map_err(|e| e.to_string())?;
+        let mut checksum = [0; 4];
+        source
+            .read_exact_at(body + 24 + bytes, &mut checksum)
+            .map_err(|e| e.to_string())?;
+        if adler2::adler32_slice(&entries) != u32::from_le_bytes(checksum) {
+            return Err("EWF table entries checksum mismatch".into());
+        }
+        chunks
+            .try_reserve(count as usize)
+            .map_err(|e| format!("cannot allocate EWF chunk index: {e}"))?;
+        for entry in entries.as_chunks::<4>().0 {
+            let value = le_u32(entry, 0)?;
+            chunks.push(Chunk {
+                segment,
+                offset: base
+                    .checked_add(u64::from(value & 0x7fff_ffff))
+                    .ok_or("EWF chunk offset overflow")?,
+                stored_size: 0,
+                compressed: value & 0x8000_0000 != 0,
+            });
+        }
+        let inline_start = body + 28 + bytes;
+        if inline_start < body + len {
+            storage.push(inline_start..body + len);
+        }
+        Ok(())
+    }
+
+    fn read_chunk(&self, index: usize) -> io::Result<Arc<Vec<u8>>> {
+        let chunk = self
+            .chunks
+            .get(index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing EWF chunk"))?;
+        debug!(
+            "Reading EWF chunk {index} from segment {}",
+            chunk.segment + 1
+        );
+        let mut stored = vec![0; chunk.stored_size];
+        self.segments[chunk.segment].read_exact_at(chunk.offset, &mut stored)?;
+        let mut data = if chunk.compressed {
+            let mut decoded = Vec::new();
+            ZlibDecoder::new(&stored[..])
+                .take(self.volume.chunk_size() as u64 + 1)
+                .read_to_end(&mut decoded)?;
+            decoded
+        } else {
+            if stored.len() < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated raw EWF chunk",
+                ));
+            }
+            let len = stored.len() - 4;
+            if adler2::adler32_slice(&stored[..len]) != le_u32(&stored, len)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "EWF chunk checksum mismatch",
+                ));
+            }
+            stored.truncate(len);
+            stored
+        };
+        let logical_len = (self.get_image_size() - index as u64 * self.volume.chunk_size() as u64)
+            .min(self.volume.chunk_size() as u64) as usize;
+        if data.len() < logical_len || data.len() > self.volume.chunk_size() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EWF decoded chunk length does not match disk geometry",
+            ));
+        }
+        data.truncate(logical_len);
+        Ok(Arc::new(data))
     }
 }
-
-// ===== impl EwfHeader ========================================================
-impl EwfHeader {
-    /// Read and validate an `EwfHeader` from the **start** of `file`.
-    ///
-    /// The function ensures the 8-byte signature matches either the *L01* or
-    /// *E01* flavour and validates a few sanity bytes that must follow.
-    fn new(mut file: &File) -> Result<Self, String> {
-        const EWF_L01_SIGNATURE: [u8; 8] = [0x4d, 0x56, 0x46, 0x09, 0x0d, 0x0a, 0xff, 0x00];
-        const EWF_E01_SIGNATURE: [u8; 8] = [0x45, 0x56, 0x46, 0x09, 0x0d, 0x0a, 0xff, 0x00];
-
-        let mut signature = [0u8; 8];
-        file.read_exact(&mut signature).unwrap();
-
-        if signature != EWF_L01_SIGNATURE && signature != EWF_E01_SIGNATURE {
-            return Err("Invalid Signature.".into());
+impl Read for EWF {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut copied = 0;
+        while copied < buf.len() && self.position < self.get_image_size() {
+            let index = (self.position / self.volume.chunk_size() as u64) as usize;
+            let data = match self
+                .cached_chunk
+                .as_ref()
+                .filter(|(number, _)| *number == index)
+            {
+                Some((_, data)) => Arc::clone(data),
+                None => match self.read_chunk(index) {
+                    Ok(data) => {
+                        self.cached_chunk = Some((index, Arc::clone(&data)));
+                        data
+                    }
+                    Err(_) if copied != 0 => return Ok(copied),
+                    Err(error) => return Err(error),
+                },
+            };
+            let within = (self.position % self.volume.chunk_size() as u64) as usize;
+            let count = (buf.len() - copied).min(data.len() - within);
+            buf[copied..copied + count].copy_from_slice(&data[within..within + count]);
+            self.position += count as u64;
+            copied += count;
         }
-
-        let mut one_byte = [0u8; 1];
-        file.read_exact(&mut one_byte).unwrap();
-
-        let mut segment_number = [0u8; 2];
-        file.read_exact(&mut segment_number).unwrap();
-
-        let mut zero_field = [0u8; 2];
-        file.read_exact(&mut zero_field).unwrap();
-
-        if one_byte[0] != 1 || zero_field != [0u8; 2] {
-            return Err("Invalid Header Fields.".into());
-        }
-
-        Ok(Self {
-            _signature: signature,
-            segment_number: u16::from_le_bytes(segment_number),
-        })
+        Ok(copied)
     }
 }
-
-// ===== impl EwfSectionDescriptor ============================================
-impl EwfSectionDescriptor {
-    /// Parse a **section descriptor** present at `offset` in `file`.
-    fn new(mut file: &File, offset: u64) -> Self {
-        let mut section_type_def = [0u8; 16];
-        let mut next_section_offset = [0u8; 8];
-        let mut section_size = [0u8; 8];
-        let mut checksum = [0u8; 4];
-
-        read_exact_at(&mut file, offset, &mut section_type_def).unwrap();
-        read_exact_at(&mut file, offset + 16, &mut next_section_offset).unwrap();
-        read_exact_at(&mut file, offset + 24, &mut section_size).unwrap();
-        read_exact_at(&mut file, offset + 72, &mut checksum).unwrap();
-
-        let mut section_type = String::from_utf8(section_type_def.to_vec()).unwrap();
-        section_type.retain(|c| c != '\0');
-
-        Self {
-            section_type_def: section_type,
-            next_section_offset: u64::from_le_bytes(next_section_offset),
-            section_size: u64::from_le_bytes(section_size),
-            _checksum: u32::from_le_bytes(checksum),
+impl Seek for EWF {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let offset = match position {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::Current(offset) => checked_offset(self.position, offset)?,
+            SeekFrom::End(offset) => checked_offset(self.get_image_size(), offset)?,
+        };
+        if offset > self.get_image_size() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek beyond EWF image size",
+            ));
         }
+        self.position = offset;
+        Ok(offset)
     }
 }
+fn read_magic(file: &mut File) -> Option<[u8; 8]> {
+    let mut magic = [0; 8];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut magic).ok()?;
+    Some(magic)
+}
+fn first_magic(path: &str) -> Option<[u8; 8]> {
+    let first = find_files(Path::new(path)).ok()?.into_iter().next()?;
+    read_magic(&mut File::open(first).ok()?)
+}
+fn find_files(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve EWF path: {e}"))?;
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if extension.len() != 3
+        || !matches!(
+            extension.as_bytes()[0].to_ascii_uppercase(),
+            b'E' | b'L' | b'S'
+        )
+    {
+        return Ok(vec![path]);
+    }
+    let parent = path.parent().ok_or("EWF path has no parent")?;
+    let stem = path.file_stem().ok_or("EWF path has no stem")?;
+    let family = extension.as_bytes()[0].to_ascii_uppercase();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
+        let candidate = entry.map_err(|e| e.to_string())?.path();
+        let ext = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .as_bytes();
+        if candidate.file_stem() == Some(stem)
+            && ext.len() == 3
+            && ext[0].to_ascii_uppercase() == family
+            && ext[1..].iter().all(u8::is_ascii_alphanumeric)
+        {
+            files.push(candidate);
+        }
+    }
+    files.sort_by_cached_key(|p| {
+        p.extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_uppercase()
+    });
+    if files.is_empty() {
+        return Err("no EWF segments found".into());
+    }
+    Ok(files)
+}
 
-// ===== impl EwfHeaderSection ===============================================
+struct EwfHeaderSection;
 impl EwfHeaderSection {
     /* ---------------------------------------------------------------- helpers */
 
     /// Decode raw bytes (`ASCII` first, then `UTF-16LE`) into a `String`.
     fn decode(raw: &[u8]) -> String {
+        if raw.len().is_multiple_of(2) && (raw.starts_with(&[0xff, 0xfe]) || raw.get(1) == Some(&0))
+        {
+            let words: Vec<_> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            return String::from_utf16_lossy(&words);
+        }
         if let Ok(txt) = String::from_utf8(raw.to_vec()) {
             return txt;
         }
         if raw.len().is_multiple_of(2) {
             let utf16: Vec<u16> = raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             if let Ok(txt) = String::from_utf16(&utf16) {
@@ -300,503 +692,18 @@ impl EwfHeaderSection {
         }
         map
     }
-
-    /// Inflate the compressed section and immediately parse its metadata.
-    fn new(file: &File, offset: u64, section: &EwfSectionDescriptor) -> Result<Self, String> {
-        let mut fd = file.try_clone().unwrap();
-        fd.seek(SeekFrom::Start(offset)).unwrap();
-
-        let mut compressed = vec![0; section.section_size as usize];
-        fd.read_exact(&mut compressed).unwrap();
-
-        let mut decoder = ZlibDecoder::new(&compressed[..]);
-        let mut data = Vec::new();
-        decoder
-            .read_to_end(&mut data)
-            .map_err(|_| "Could not decompress the header section".into())
-            .map(|_| {
-                let metadata = Self::parse_metadata(&data);
-                Self {
-                    _data: data,
-                    metadata,
-                }
-            })
-    }
-}
-
-// ===== impl EWF =============================================================
-impl EWF {
-    /// Create a new `EWF` reader from **any** file belonging to the image.
-    ///
-    /// *Example* – reading from the very first segment:
-    /// ```no_run
-    /// # use exhume_body::ewf::EWF;
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut ewf = EWF::new("/evidence/disk.E01")?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn new(file_path: &str) -> Result<Self, String> {
-        let fp = Path::new(file_path);
-        let files = find_files(fp)?;
-
-        let mut ewf = Self::default();
-
-        // Iterate over every segment and merge their structures.
-        for file in files {
-            let canonical = file.canonicalize().map_err(|error| {
-                format!("cannot resolve EWF segment {}: {error}", file.display())
-            })?;
-            if ewf.segment_paths.contains(&canonical) {
-                return Err(format!(
-                    "EWF segment set resolves the same backing file more than once: {}",
-                    canonical.display()
-                ));
-            }
-            let fd = File::open(&canonical).map_err(|error| {
-                format!("cannot open EWF segment {}: {error}", canonical.display())
-            })?;
-            ewf = ewf.parse_segment(fd)?;
-            ewf.segment_paths.push(canonical);
-        }
-
-        Ok(ewf)
-    }
-    /// Ref: https://github.com/libyal/libewf/blob/main/documentation/Expert%20Witness%20Compression%20Format%202%20(EWF2).asciidoc
-    /// Outputs a human-readable summary to the current `log` subscriber.
-    pub fn print_info(&self) {
-        info!("EWF File Information:");
-        info!("Number of Segments: {}", self.segments.len());
-
-        if !self.header.metadata.is_empty() {
-            info!("Acquisition Metadata:");
-
-            // canonical display order
-            let order = [
-                "c", "cn", "n", "en", "a", "e", "ex", "t", "nt", "av", "ov", "m", "u", "p", "r",
-            ];
-
-            /// Map identifier → human-readable label.
-            fn pretty(id: &str) -> &str {
-                match id {
-                    "c" | "cn" => "Case Number",
-                    "n" | "en" => "Evidence Number",
-                    "a" => "Description",
-                    "e" | "ex" => "Examiner",
-                    "t" | "nt" => "Notes",
-                    "av" => "Application Version",
-                    "ov" => "OS Version",
-                    "m" => "Acquisition Date",
-                    "u" => "System Date",
-                    "p" => "Password Hash",
-                    "r" => "Reserved",
-                    _ => id, // fall back to the caller’s borrow
-                }
-            }
-
-            // first: well-known keys in a stable order
-            for k in order {
-                if let Some(v) = self.header.metadata.get(k) {
-                    info!("  {}: {}", pretty(k), v);
-                }
-            }
-            // then any non-standard fields
-            for (k, v) in &self.header.metadata {
-                if !order.contains(&k.as_str()) {
-                    info!("  {}: {}", pretty(k), v);
-                }
-            }
-        }
-        info!("Volume Information:");
-        info!("  Chunk Count: {}", self.volume.chunk_count);
-        info!(
-            "  Sectors Per Chunk: {} ({} bytes)",
-            self.volume.sector_per_chunk,
-            self.volume.chunk_size()
-        );
-        info!("  Bytes Per Sector: {}", self.volume.bytes_per_sector);
-        info!("  Total Sector Count: {}", self.volume.total_sector_count);
-
-        info!("Chunk Information:");
-        for (segment_number, chunks) in &self.chunks {
-            info!("  Segment Number: {}", segment_number);
-            info!("  Number of Chunks: {}", chunks.len());
-            for chunk in chunks {
-                debug!(
-                    "    Chunk Number: {} – Compressed: {} – Data Offset: 0x{:x}",
-                    chunk.chunk_number, chunk.compressed, chunk.data_offset
-                );
-            }
-        }
-    }
-
-    /// Returns the logical sector size declared in the volume section.
-    #[inline]
-    pub fn get_sector_size(&self) -> u16 {
-        self.volume.bytes_per_sector as u16
-    }
-
-    /// Returns the logical size of the disk image in bytes.
-    #[inline]
-    pub fn get_image_size(&self) -> u64 {
-        self.volume.total_sector_count as u64 * self.volume.bytes_per_sector as u64
-    }
-
-    /// Canonical paths for all segment files used by this EWF reader.
-    pub fn backing_paths(&self) -> &[PathBuf] {
-        &self.segment_paths
-    }
-
-    // ---------------------------------------------------------------------
-    // Internal helpers (parsing & IO glue). Nothing below this point is part
-    // of the public API.
-    // ---------------------------------------------------------------------
-
-    /// Parse the *table* section and return a flat list of chunks.
-    fn parse_table(&mut self, mut file: &File, offset: u64) -> Vec<Chunk> {
-        // Reference: §3.9.1 of the official spec.
-        let mut chunks = Vec::new();
-        let mut buffer = [0u8; 4];
-        read_exact_at(&mut file, offset, &mut buffer).unwrap();
-        let entry_count = u32::from_le_bytes(buffer);
-
-        let mut buffer_u64 = [0u8; 8];
-        file.seek(SeekFrom::Start(offset + 8)).unwrap();
-        file.read_exact(&mut buffer_u64).unwrap();
-        let table_base_offset = u64::from_le_bytes(buffer_u64);
-
-        file.read_exact(&mut buffer).unwrap(); // checksum – ignored
-
-        file.seek(SeekFrom::Start(offset + 24)).unwrap();
-        let mut entry_buffer = vec![0u8; entry_count as usize * 4];
-        file.read_exact(&mut entry_buffer).unwrap();
-
-        for i in 0..entry_count as usize {
-            let start = i * 4;
-            let tentry = u32::from_le_bytes(entry_buffer[start..start + 4].try_into().unwrap());
-            let msb = 0x8000_0000u32;
-            let mut ptr = (tentry & 0x7FFF_FFFF) as u64;
-            ptr += table_base_offset;
-
-            chunks.push(Chunk {
-                compressed: (tentry & msb) != 0,
-                data_offset: ptr,
-                chunk_number: self.chunk_count,
-            });
-
-            self.chunk_count = self
-                .chunk_count
-                .checked_add(1)
-                .expect("Chunk count overflow");
-        }
-        chunks
-    }
-
-    /// Fully parse a single *segment* and merge its metadata into `self`.
-    fn parse_segment(mut self, file: File) -> Result<Self, String> {
-        self.ewf_header = EwfHeader::new(&file)?;
-
-        // Position ourselves right *after* the header (13 bytes).
-        let mut current_offset = 13u64;
-        let ewf_section_descriptor_size = 0x4c;
-        let mut extracted_chunks = Vec::new();
-
-        loop {
-            let section = EwfSectionDescriptor::new(&file, current_offset);
-            let section_offset = section.next_section_offset;
-            let section_size = section.section_size;
-            let section_type = section.section_type_def.clone();
-            self.sections.push(section);
-
-            match section_type.as_str() {
-                "header" | "header2" => {
-                    let h = EwfHeaderSection::new(
-                        &file,
-                        current_offset + ewf_section_descriptor_size,
-                        self.sections.last().unwrap(),
-                    )?;
-                    if self.header._data.is_empty() {
-                        self.header = h;
-                    } else {
-                        // header2 values overwrite duplicates from header (UTF-16 beats ASCII)
-                        self.header.metadata.extend(h.metadata);
-                    }
-                }
-                "disk" | "volume" => {
-                    self.volume =
-                        EwfVolumeSection::new(&file, current_offset + ewf_section_descriptor_size);
-                }
-                "table" => {
-                    extracted_chunks.extend(
-                        self.parse_table(&file, current_offset + ewf_section_descriptor_size),
-                    );
-                }
-                "sectors" => {
-                    self.end_of_sectors.insert(
-                        self.ewf_header.segment_number as usize,
-                        current_offset + section_size,
-                    );
-                }
-                _ => {}
-            }
-
-            if current_offset == section_offset || section_type == "done" {
-                break;
-            }
-            current_offset = section_offset;
-        }
-
-        self.segments.push(file);
-        self.chunks
-            .insert(self.ewf_header.segment_number as usize, extracted_chunks);
-        Ok(self)
-    }
-
-    /// Read and *optionally* inflate the `chunk_number` of `segment`.
-    fn read_chunk(&self, segment: usize, chunk_number: usize) -> Vec<u8> {
-        debug!(
-            "Reading chunk number {} (segment {})",
-            chunk_number, segment
-        );
-
-        if chunk_number >= self.chunks[&segment].len() {
-            error!(
-                "Could not read chunk number {} in segment {}",
-                chunk_number, segment
-            );
-            std::process::exit(1);
-        }
-
-        let chunk = &self.chunks[&segment][chunk_number];
-        let start_offset = chunk.data_offset;
-
-        let mut file = self.segments[segment - 1].try_clone().unwrap();
-        file.seek(SeekFrom::Start(start_offset)).unwrap();
-
-        if !chunk.compressed {
-            let mut data = vec![0u8; self.volume.chunk_size()];
-            file.read_exact(&mut data).unwrap();
-            return data;
-        }
-
-        // Compressed chunk – compute its length first (end offset varies).
-        let end_offset = if chunk.data_offset == self.chunks[&segment].last().unwrap().data_offset {
-            self.end_of_sectors[&segment]
-        } else {
-            self.chunks[&segment][chunk_number + 1].data_offset
-        };
-        let mut compressed_data = vec![0u8; (end_offset - start_offset) as usize];
-        file.read_exact(&mut compressed_data).unwrap();
-
-        let mut decoder = ZlibDecoder::new(&compressed_data[..]);
-        let mut data = Vec::new();
-        decoder.read_to_end(&mut data).unwrap();
-        data
-    }
-
-    /// Copy `buf.len()` bytes from the image into `buf`, starting at the
-    /// *current* offset (tracked by `self.cached_chunk`). Returns the amount of
-    /// bytes actually copied (0 on EOF).
-    fn ewf_read(&mut self, buf: &mut [u8]) -> usize {
-        let mut total_bytes_read = 0;
-        let mut remaining = buf.len();
-
-        // Ensure we have something in cache.
-        if self.cached_chunk.data.is_empty() {
-            self.cached_chunk.data =
-                self.read_chunk(self.cached_chunk.segment, self.cached_chunk.number);
-        }
-
-        // While there is still room in the caller buffer.
-        while remaining > 0 {
-            let current_chunk_size = self.volume.chunk_size();
-            let available_in_chunk = current_chunk_size - self.cached_chunk.ptr;
-
-            if available_in_chunk >= remaining {
-                // Enough data available – just copy and return.
-                buf[total_bytes_read..total_bytes_read + remaining].copy_from_slice(
-                    &self.cached_chunk.data
-                        [self.cached_chunk.ptr..self.cached_chunk.ptr + remaining],
-                );
-                self.cached_chunk.ptr += remaining;
-                total_bytes_read += remaining;
-                remaining = 0;
-            } else {
-                // Drain the rest of the current chunk.
-                buf[total_bytes_read..total_bytes_read + available_in_chunk]
-                    .copy_from_slice(&self.cached_chunk.data[self.cached_chunk.ptr..]);
-                total_bytes_read += available_in_chunk;
-                remaining -= available_in_chunk;
-                self.cached_chunk.ptr = current_chunk_size; // EOF of chunk.
-
-                // Move to **next** chunk (same segment or the following one).
-                if self.cached_chunk.segment < self.segments.len()
-                    || (self.cached_chunk.segment == self.segments.len()
-                        && self.cached_chunk.number + 1
-                            < self.chunks[&self.cached_chunk.segment].len())
-                {
-                    if self.cached_chunk.number + 1 < self.chunks[&self.cached_chunk.segment].len()
-                    {
-                        self.cached_chunk.number += 1;
-                    } else {
-                        self.cached_chunk.segment += 1;
-                        self.cached_chunk.number = 0;
-                    }
-
-                    self.cached_chunk.data =
-                        self.read_chunk(self.cached_chunk.segment, self.cached_chunk.number);
-                    self.cached_chunk.ptr = 0;
-                } else {
-                    // No more data.
-                    break;
-                }
-            }
-        }
-        total_bytes_read
-    }
-
-    /// Translate an absolute offset into the appropriate chunk and refresh the
-    /// cache so that subsequent reads start from there.
-    fn ewf_seek(&mut self, offset: usize) -> io::Result<()> {
-        if offset > self.volume.max_offset() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Offset 0x{:x} is beyond image size (0x{:x})",
-                    offset,
-                    self.volume.max_offset()
-                ),
-            ));
-        }
-
-        let chunk_size = self.volume.chunk_size();
-        let mut chunk_number = offset / chunk_size;
-        if chunk_number >= self.volume.chunk_count as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Chunk number exceeds declared chunk_count",
-            ));
-        }
-
-        // Locate the appropriate segment.
-        let mut segment = 1;
-        while segment < self.segments.len()
-            && (self.chunks[&segment][0].chunk_number > chunk_number
-                || chunk_number > self.chunks[&segment].last().unwrap().chunk_number)
-        {
-            segment += 1;
-        }
-
-        chunk_number -= self.chunks[&segment][0].chunk_number;
-
-        // Populate cache.
-        self.cached_chunk.data = self.read_chunk(segment, chunk_number);
-        self.cached_chunk.number = chunk_number;
-        self.cached_chunk.segment = segment;
-        self.cached_chunk.ptr = offset % chunk_size;
-        self.position = offset as u64;
-        Ok(())
-    }
-}
-
-// ===== Clone impl ===========================================================
-impl Clone for EWF {
-    fn clone(&self) -> Self {
-        let segments = self
-            .segments
-            .iter()
-            .map(|fd| fd.try_clone().expect("failed to duplicate segment FD"))
-            .collect();
-
-        Self {
-            segments,
-            segment_paths: self.segment_paths.clone(),
-            ewf_header: self.ewf_header.clone(),
-            sections: self.sections.clone(),
-            header: self.header.clone(),
-            volume: self.volume.clone(),
-            chunks: self.chunks.clone(),
-            end_of_sectors: self.end_of_sectors.clone(),
-            cached_chunk: self.cached_chunk.clone(),
-            chunk_count: self.chunk_count,
-            position: self.position,
-        }
-    }
-}
-
-// ===== std::io trait implementations =======================================
-impl Read for EWF {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let bytes_read = self.ewf_read(buf);
-        Ok(bytes_read)
-    }
-}
-
-impl Seek for EWF {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let new_offset = match pos {
-            SeekFrom::Start(o) => o as i64,
-            SeekFrom::Current(o) => self.position as i64 + o,
-            SeekFrom::End(o) => self.volume.max_offset() as i64 + o,
-        };
-
-        if new_offset < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Seek before start of image",
-            ));
-        }
-
-        let new_offset_usize = new_offset as usize;
-        self.ewf_seek(new_offset_usize)?;
-        Ok(new_offset as u64)
-    }
-}
-
-// ===== helpers ==============================================================
-/// Look for every segment belonging to the *same* multi-part image as `path`.
-///
-/// The function builds a glob pattern **in the parent directory** replacing the
-/// numeric suffix with a wild-card (e.g. `image.E01` ⇒ `image.E??`) and returns
-/// the sorted list of matching paths.
-fn find_files(path: &Path) -> Result<Vec<PathBuf>, String> {
-    let path = path
-        .canonicalize()
-        .map_err(|_| "Invalid path".to_string())?;
-    let filename = path.file_name().ok_or("Invalid file name")?;
-    let filename_str = filename.to_str().ok_or("Invalid file name")?;
-
-    if filename_str.len() < 2 {
-        return Err("File name too short".into());
-    }
-
-    let base_filename = &filename_str[..filename_str.len() - 2];
-    let parent = path.parent().ok_or("No parent directory")?;
-
-    let mut pattern_path = PathBuf::from(parent);
-    pattern_path.push(format!("{}??", base_filename));
-    let pattern = pattern_path.to_str().ok_or("Invalid pattern")?.to_string();
-
-    let files = glob::glob(&pattern).map_err(|e| format!("Glob error: {}", e))?;
-    let mut paths: Vec<PathBuf> = files.filter_map(Result::ok).collect();
-    paths.sort();
-
-    Ok(paths)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
     #[test]
     fn segment_discovery_and_cloning_preserve_all_backing_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let first = directory.path().join("evidence.E01");
-        let second = directory.path().join("evidence.E02");
-        fs::write(&first, b"first").unwrap();
-        fs::write(&second, b"second").unwrap();
-
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("evidence[1].E01");
+        let second = dir.path().join("evidence[1].E02");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
         let discovered = find_files(&second).unwrap();
         assert_eq!(
             discovered,
@@ -805,12 +712,8 @@ mod tests {
                 second.canonicalize().unwrap()
             ]
         );
-
         let ewf = EWF {
-            segment_paths: discovered
-                .iter()
-                .map(|path| path.canonicalize().unwrap())
-                .collect(),
+            segment_paths: discovered,
             ..EWF::default()
         };
         assert_eq!(ewf.clone().backing_paths(), ewf.backing_paths());

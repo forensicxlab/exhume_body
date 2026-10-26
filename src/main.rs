@@ -1,180 +1,94 @@
 use clap::*;
 use clap_num::maybe_hex;
-use exhume_body::Body;
+use exhume_body::{credentials, Body};
 use indicatif::{ProgressBar, ProgressStyle};
-use log::{debug, error, info, LevelFilter};
+use log::{error, info, LevelFilter};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::process::ExitCode;
 
 const EXPORT_CHUNK: usize = 1024 * 1024;
 
-fn process_file(file_path: &str, format: &str, size: &u64, offset: &u64) {
-    let mut reader: Body;
-    match format {
-        "raw" => {
-            info!("Processing the file '{}' in 'raw' format...", file_path);
-            reader = Body::new_from(file_path.to_string(), format, Some(*offset));
-
-            debug!("------------------------------------------------------------");
-            info!("Selected format: RAW");
-            info!("Description: Raw Data");
-            debug!("------------------------------------------------------------");
-        }
-        "ewf" => {
-            reader = Body::new_from(file_path.to_string(), format, Some(*offset));
-            info!("Processing the file '{}' in 'ewf' format...", file_path);
-            info!("------------------------------------------------------------");
-            info!("Selected format: EWF");
-            info!("Description: Expert Witness Format.");
-            info!("Sector size: {:?}", reader.get_sector_size());
-            debug!("------------------------------------------------------------");
-        }
-        "vmdk" => {
-            info!("Processing the file '{}' in 'vmdk' format...", file_path);
-            reader = Body::new_from(file_path.to_string(), format, Some(*offset));
-            info!("------------------------------------------------------------");
-            info!("Selected format: VMDK");
-            info!("Description: VMDK (Virtual Machine Disk) file.");
-            debug!("------------------------------------------------------------");
-        }
-        "aff" => {
-            info!("Processing the file '{}' in 'aff' format...", file_path);
-            reader = Body::new_from(file_path.to_string(), "aff", Some(*offset));
-            info!("------------------------------------------------------------");
-            info!("Selected format: AFF");
-            info!("Description: Advanced Forensics Format.");
-            info!("Sector size: {:?}", reader.get_sector_size());
-            debug!("------------------------------------------------------------");
-        }
-        "auto" => {
-            info!("Processing the file '{}' in 'auto' format...", file_path);
-            reader = Body::new_from(file_path.to_string(), format, Some(*offset));
-        }
-        "aff4" | "aff4l" => {
-            info!("Processing the file '{}' in 'aff4' format...", file_path);
-            reader = Body::new_from(file_path.to_string(), "aff4", Some(*offset));
-            info!("------------------------------------------------------------");
-            info!("Selected format: AFF4 / AFF4-L");
-            info!("Description: AFF4 ImageStream (Zip volume).");
-            info!("Sector size: {:?}", reader.get_sector_size());
-            debug!("------------------------------------------------------------");
-        }
-        "qcow2" => {
-            info!("Processing the file '{}' in 'qcow2' format...", file_path);
-            reader = Body::new_from(file_path.to_string(), format, Some(*offset));
-            info!("------------------------------------------------------------");
-            info!("Selected format: QCOW2");
-            info!("Description: QCOW2 (QEMU Copy-On-Write) image.");
-            info!("Sector size: {:?}", reader.get_sector_size());
-            debug!("------------------------------------------------------------");
-        }
-        "vhdx" => {
-            info!("Processing the file '{}' in 'vhdx' format...", file_path);
-            reader = Body::new_from(file_path.to_string(), format, Some(*offset));
-            info!("------------------------------------------------------------");
-            info!("Selected format: VHDX");
-            info!("Description: VHDX (Hyper-V Virtual Hard Disk v2) image.");
-            info!("Sector size: {:?}", reader.get_sector_size());
-            debug!("------------------------------------------------------------");
-        }
-        _ => {
-            error!(
-                "Invalid format '{}'. Supported formats are 'raw', 'ewf', 'vmdk', 'aff', 'aff4', 'qcow2', 'vhdx', and 'auto'.",
-                format
-            );
-            std::process::exit(1);
-        }
+fn process_file(mut body: Body, size: u64, offset: u64) -> Result<(), String> {
+    body.print_info();
+    if offset
+        .checked_add(size)
+        .is_none_or(|end| end > body.get_image_size())
+    {
+        return Err("requested range exceeds the logical image size".into());
     }
-    reader.print_info();
-
-    let mut bytes = vec![0u8; *size as usize];
-    reader.read_exact(&mut bytes).unwrap();
-    let result = String::from_utf8_lossy(&bytes);
-    println!("{}", result);
+    body.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("cannot seek: {e}"))?;
+    let size = usize::try_from(size).map_err(|_| "requested size does not fit in memory")?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|e| format!("cannot allocate read buffer: {e}"))?;
+    bytes.resize(size, 0);
+    body.read_exact(&mut bytes)
+        .map_err(|e| format!("cannot read evidence: {e}"))?;
+    println!("{}", String::from_utf8_lossy(&bytes));
+    Ok(())
 }
 
-fn export_to_raw(input: &str, format: &str, output: &str) {
-    let mut body = Body::new(input.to_string(), format);
+fn export_to_raw(mut body: Body, output: &str) -> Result<(), String> {
     body.print_info();
-
-    let total = match body.seek(SeekFrom::End(0)) {
-        Ok(n) => n,
-        Err(e) => {
-            error!("Cannot determine image size: {}", e);
-            std::process::exit(1);
+    let total = body.get_image_size();
+    body.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    if output != "-" {
+        for input in body.backing_paths()? {
+            if Path::new(output).exists()
+                && same_file::is_same_file(output, &input).map_err(|e| e.to_string())?
+            {
+                return Err("export destination is an evidence backing file".into());
+            }
         }
-    };
-    body.seek(SeekFrom::Start(0)).unwrap();
-
-    info!(
-        "Exporting {} bytes ({:.2} GiB) to '{}'",
-        total,
-        total as f64 / (1u64 << 30) as f64,
-        output
-    );
-
-    let writer: Box<dyn Write> = if output == "-" {
+    }
+    let mut writer: Box<dyn Write> = if output == "-" {
         Box::new(io::stdout().lock())
     } else {
-        match std::fs::File::create(output) {
-            Ok(f) => Box::new(BufWriter::new(f)),
-            Err(e) => {
-                error!("Cannot create output file '{}': {}", output, e);
-                std::process::exit(1);
-            }
-        }
+        Box::new(BufWriter::new(
+            std::fs::File::create(output).map_err(|e| format!("cannot create output file: {e}"))?,
+        ))
     };
-    let mut writer = writer;
-
+    info!("Exporting {total} logical bytes to '{output}'");
     let bar = if output == "-" {
-        let b = ProgressBar::hidden();
-        b
+        ProgressBar::hidden()
     } else {
-        let b = ProgressBar::new(total);
-        b.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})",
-            )
-            .unwrap()
-            .progress_chars("=>-"),
-        );
-        b
+        let bar = ProgressBar::new(total);
+        bar.set_style(ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta})"
+        ).map_err(|e| e.to_string())?.progress_chars("=>-"));
+        bar
     };
-
-    let mut buf = vec![0u8; EXPORT_CHUNK];
-    let mut written: u64 = 0;
-    loop {
-        let remaining = total - written;
-        if remaining == 0 {
-            break;
+    let mut buffer = vec![0; EXPORT_CHUNK];
+    let mut written = 0;
+    while written < total {
+        let count = (total - written).min(buffer.len() as u64) as usize;
+        let read = body
+            .read(&mut buffer[..count])
+            .map_err(|e| format!("cannot read evidence: {e}"))?;
+        if read == 0 {
+            return Err(format!(
+                "unexpected EOF after {written} of {total} logical bytes"
+            ));
         }
-        let to_read = (remaining as usize).min(EXPORT_CHUNK);
-        match body.read(&mut buf[..to_read]) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Err(e) = writer.write_all(&buf[..n]) {
-                    error!("Write error: {}", e);
-                    std::process::exit(1);
-                }
-                written += n as u64;
-                bar.set_position(written);
-            }
-            Err(e) => {
-                error!("Read error: {}", e);
-                std::process::exit(1);
-            }
-        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|e| format!("cannot write export: {e}"))?;
+        written += read as u64;
+        bar.set_position(written);
     }
-
-    if let Err(e) = writer.flush() {
-        error!("Flush error: {}", e);
-        std::process::exit(1);
-    }
+    writer
+        .flush()
+        .map_err(|e| format!("cannot flush export: {e}"))?;
     bar.finish_with_message("done");
-    info!("Export complete: {} bytes written to '{}'", written, output);
+    info!("Export complete: {written} bytes written to '{output}'");
+    Ok(())
 }
 
-fn main() {
-    let matches = Command::new("exhume_body")
+fn command() -> Command {
+    Command::new("exhume_body")
         .version(crate_version!())
         .author(crate_authors!())
         .about("Exhume a body of data from many file formats.")
@@ -182,7 +96,6 @@ fn main() {
             Arg::new("body")
                 .short('b')
                 .long("body")
-                .value_parser(value_parser!(String))
                 .required(true)
                 .help("The path to the body to exhume."),
         )
@@ -190,11 +103,11 @@ fn main() {
             Arg::new("format")
                 .short('f')
                 .long("format")
-                .value_parser(value_parser!(String))
-                .required(false)
-                .help(
-                    "The format of the file, either 'raw', 'ewf', 'vmdk', 'aff', 'aff4', 'qcow2', 'vhdx' or 'auto'.",
-                ),
+                .default_value("auto")
+                .value_parser([
+                    "raw", "ewf", "vmdk", "aff", "aff4", "aff4l", "qcow2", "vhdx", "auto",
+                ])
+                .help("The input image format."),
         )
         .arg(
             Arg::new("size")
@@ -202,23 +115,21 @@ fn main() {
                 .long("size")
                 .value_parser(maybe_hex::<u64>)
                 .required_unless_present("export")
-                .help("The size (in bytes) to read (not required when --export is used)."),
+                .help("Number of logical bytes to read."),
         )
         .arg(
             Arg::new("offset")
                 .short('o')
                 .long("offset")
                 .value_parser(maybe_hex::<u64>)
-                .required(false)
-                .help("Read at a specific offset."),
+                .default_value("0")
+                .help("Logical byte offset to read."),
         )
         .arg(
             Arg::new("export")
                 .short('e')
                 .long("export")
-                .value_parser(value_parser!(String))
-                .required(false)
-                .help("Export the full image as a raw/dd file. Use '-' to write to stdout."),
+                .help("Export the logical image as raw/dd; '-' writes to stdout."),
         )
         .arg(
             Arg::new("log_level")
@@ -226,31 +137,81 @@ fn main() {
                 .long("log-level")
                 .value_parser(["error", "warn", "info", "debug", "trace"])
                 .default_value("info")
-                .help("Set the log verbosity level"),
+                .help("Set the log verbosity level."),
         )
-        .get_matches();
+        .arg(
+            Arg::new("password_file")
+                .long("password-file")
+                .global(true)
+                .value_name("PATH")
+                .conflicts_with("password_stdin")
+                .help("Read the image container password from a file; remove one trailing line ending."),
+        )
+        .arg(
+            Arg::new("password_stdin")
+                .long("password-stdin")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Read the image container password from stdin; remove one trailing line ending."),
+        )
+}
 
-    let log_level_str = matches.get_one::<String>("log_level").unwrap();
-    let level_filter = match log_level_str.as_str() {
-        "error" => LevelFilter::Error,
-        "warn" => LevelFilter::Warn,
-        "info" => LevelFilter::Info,
-        "debug" => LevelFilter::Debug,
-        "trace" => LevelFilter::Trace,
-        _ => LevelFilter::Info,
-    };
+fn main() -> ExitCode {
+    let matches = command().get_matches();
+    let level = matches
+        .get_one::<String>("log_level")
+        .and_then(|s| s.parse::<LevelFilter>().ok())
+        .unwrap_or(LevelFilter::Info);
+    env_logger::Builder::new().filter_level(level).init();
+    let input = matches.get_one::<String>("body").expect("required by clap");
+    let format = matches
+        .get_one::<String>("format")
+        .expect("defaulted by clap");
+    let result = credentials::open_body(
+        input,
+        format,
+        matches
+            .get_one::<String>("password_file")
+            .map(String::as_str),
+        matches.get_flag("password_stdin"),
+    )
+    .and_then(|body| {
+        if let Some(output) = matches.get_one::<String>("export") {
+            export_to_raw(body, output)
+        } else {
+            process_file(
+                body,
+                *matches.get_one::<u64>("size").expect("required by clap"),
+                *matches.get_one::<u64>("offset").expect("defaulted by clap"),
+            )
+        }
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            error!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    env_logger::Builder::new().filter_level(level_filter).init();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let file_path = matches.get_one::<String>("body").unwrap();
-    let auto = String::from("auto");
-    let format = matches.get_one::<String>("format").unwrap_or(&auto);
-    let offset = matches.get_one::<u64>("offset").unwrap_or(&0);
-
-    if let Some(output) = matches.get_one::<String>("export") {
-        export_to_raw(file_path, format, output);
-    } else {
-        let size = matches.get_one::<u64>("size").unwrap();
-        process_file(file_path, format, size, offset);
+    #[test]
+    fn password_sources_are_mutually_exclusive() {
+        assert!(command()
+            .try_get_matches_from([
+                "exhume_body",
+                "--body",
+                "image.raw",
+                "--size",
+                "512",
+                "--password-file",
+                "password.txt",
+                "--password-stdin",
+            ])
+            .is_err());
     }
 }

@@ -470,6 +470,9 @@ impl Qcow2Backing {
             .metadata()
             .map_err(|error| format!("cannot stat backing file {}: {error}", path.display()))?
             .len();
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve backing file {}: {error}", path.display()))?;
         Ok(Qcow2Backing::Raw { path, file, len })
     }
 
@@ -634,6 +637,42 @@ impl QCOW2 {
         File::open(file_path)
             .map(|mut file| Self::has_magic(&mut file))
             .unwrap_or(false)
+    }
+
+    /// Inspect encryption metadata without opening a backing chain or loading
+    /// cluster tables. Encrypted QCOW2 is recognized but remains unsupported.
+    pub(crate) fn probe_encryption(
+        file_path: &str,
+    ) -> Result<Option<crate::EncryptionInfo>, crate::BodyOpenError> {
+        use crate::{BodyOpenError, BodyOpenErrorKind, CredentialKind, EncryptionInfo};
+        let mut file = File::open(file_path).map_err(|error| {
+            BodyOpenError::new(
+                BodyOpenErrorKind::Io,
+                format!("cannot open QCOW2 image {file_path}: {error}"),
+            )
+        })?;
+        let len = file.metadata().map_err(|error| error.to_string())?.len();
+        let mut fixed = vec![0; min(len, 512) as usize];
+        read_exact_at(&mut file, 0, &mut fixed).map_err(|error| error.to_string())?;
+        let header = Qcow2Header::parse(&fixed)?;
+        let mut cluster = vec![0; min(len, header.cluster_size()) as usize];
+        read_exact_at(&mut file, 0, &mut cluster).map_err(|error| error.to_string())?;
+        let extensions = Qcow2HeaderExtensions::parse(&cluster, &header);
+        if header.crypt_method == 0 && !extensions.has_crypto_header {
+            return Ok(None);
+        }
+        Ok(Some(EncryptionInfo {
+            format: "QCOW2",
+            scheme: match header.crypt_method {
+                1 => "legacy AES-CBC",
+                2 => "LUKS",
+                _ => "unknown QCOW2 encryption",
+            },
+            version: None,
+            cipher: (header.crypt_method == 1).then_some("AES-128-CBC"),
+            credential_kind: CredentialKind::Password,
+            supported: false,
+        }))
     }
 
     fn has_magic(file: &mut File) -> bool {
@@ -1848,6 +1887,23 @@ mod tests {
             error.contains("encrypted") && error.contains("LUKS"),
             "{error}"
         );
+        let info = crate::Body::probe_encryption(path.to_str().unwrap(), "auto")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.scheme, "LUKS");
+        assert!(!info.supported);
+        let failure = crate::Body::open(
+            path.to_string_lossy().into_owned(),
+            "auto",
+            &crate::BodyOpenOptions::default().with_password(b"not-supported"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure.kind(),
+            crate::BodyOpenErrorKind::UnsupportedEncryption,
+        );
+        assert_eq!(failure.encryption_info(), Some(&info));
 
         let mut zstd = ImageBuilder::new(3, 12, 4096);
         zstd.compression_type = COMPRESSION_ZSTD;
