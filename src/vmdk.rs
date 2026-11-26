@@ -1503,15 +1503,19 @@ ddb.toolsVersion = "0"
         assert_eq!(descriptor.header.parent_cid, 0xffffffff);
         assert_eq!(descriptor.header.is_native_snapshot, Some(false));
         assert_eq!(
-            descriptor.extent_descriptions.get(0).unwrap().access_mode,
+            descriptor.extent_descriptions.first().unwrap().access_mode,
             VMDKExtentAccessMode::Rw
         );
         assert_eq!(
-            descriptor.extent_descriptions.get(0).unwrap().sector_number,
+            descriptor
+                .extent_descriptions
+                .first()
+                .unwrap()
+                .sector_number,
             4192256
         );
         assert_eq!(
-            descriptor.extent_descriptions.get(0).unwrap().extent_type,
+            descriptor.extent_descriptions.first().unwrap().extent_type,
             VMDKExtentType::Zero
         );
         assert_eq!(

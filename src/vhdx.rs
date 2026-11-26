@@ -173,7 +173,9 @@ fn read_guid(data: &[u8], offset: usize) -> Guid {
 
 fn decode_utf16le(data: &[u8]) -> String {
     let units: Vec<u16> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
@@ -741,7 +743,9 @@ impl VHDX {
             ));
         }
         let bat: Vec<u64> = raw_bat
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| le_u64(c, 0))
             .collect::<Result<_, _>>()?;
 

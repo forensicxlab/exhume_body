@@ -739,7 +739,7 @@ impl AFF4 {
         }
 
         let mut records: Vec<(u64, u64, u64, u32)> = Vec::with_capacity(map_bytes.len() / REC_SIZE);
-        for (i, chunk) in map_bytes.chunks_exact(REC_SIZE).enumerate() {
+        for (i, chunk) in map_bytes.as_chunks::<REC_SIZE>().0.iter().enumerate() {
             let v_off = le_u64(chunk, 0)?;
             let extent_len = le_u64(chunk, 8)?;
             let target_off = le_u64(chunk, 16)?;

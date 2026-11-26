@@ -303,7 +303,7 @@ impl Qcow2HeaderExtensions {
                     );
                 }
                 HEADER_EXT_FEATURE_NAME_TABLE => {
-                    for entry in data.chunks_exact(FEATURE_NAME_ENTRY_SIZE) {
+                    for entry in data.as_chunks::<FEATURE_NAME_ENTRY_SIZE>().0 {
                         let name_end = entry[2..].iter().position(|b| *b == 0).unwrap_or(46);
                         extensions.feature_names.push(Qcow2FeatureName {
                             kind: entry[0],
@@ -911,7 +911,9 @@ impl QCOW2 {
         read_exact_at(file, header.l1_table_offset, &mut raw)
             .map_err(|error| format!("cannot read QCOW2 L1 table: {error}"))?;
         let l1: Vec<u64> = raw
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| be_u64(c, 0))
             .collect::<Result<_, _>>()?;
         for (index, entry) in l1.iter().enumerate() {
@@ -946,7 +948,9 @@ impl QCOW2 {
             );
         }
         let table: Arc<Vec<u64>> = Arc::new(
-            raw.chunks_exact(8)
+            raw.as_chunks::<8>()
+                .0
+                .iter()
                 .map(|c| be_u64(c, 0))
                 .collect::<Result<_, _>>()?,
         );
